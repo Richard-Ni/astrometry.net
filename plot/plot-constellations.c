@@ -34,7 +34,7 @@
 #include "errors.h"
 #include "log.h"
 
-const char* OPTIONS = "hi:o:w:W:H:s:NCBpb:cjxvLn:f:MDd:G:g:JF:V:O:";
+const char* OPTIONS = "hi:o:w:W:H:s:NCBpb:cjxvLn:f:MDd:G:g:JF:V:O:S";
 
 void print_help(char* progname) {
     BOILERPLATE_HELP_HEADER(stdout);
@@ -43,6 +43,7 @@ void print_help(char* progname) {
            "   ( -L: just list the items in the field\n"
            " OR  -o <image output file; \"-\" for stdout>  )\n"
            "   [-p]: write PPM output - default is PNG\n"
+           "   [-S]: write SVG output (transparent vector overlay, ignores background image)\n"
            "   (  [-i <PPM input file>]\n"
            "   OR [-W <width> -H <height>] )\n"
            "   [-s <scale>]: scale image coordinates by this value before plotting.\n"
@@ -89,9 +90,128 @@ struct cairos_t {
 };
 typedef struct cairos_t cairos_t;
 
+static sl* svg_shapes = NULL;
+static sl* svg_labels = NULL;
+static double svg_scale = 1.0;
+static double svg_fontsize = 14.0;
+
+static void svg_escape_append(sl* out, const char* s) {
+    if (!s)
+        return;
+    for (; *s; s++) {
+        switch (*s) {
+        case '&': sl_append(out, "&amp;"); break;
+        case '<': sl_append(out, "&lt;"); break;
+        case '>': sl_append(out, "&gt;"); break;
+        case '"': sl_append(out, "&quot;"); break;
+        case '\'': sl_append(out, "&apos;"); break;
+        default: sl_appendf(out, "%c", *s); break;
+        }
+    }
+}
+
+static void svg_color(char* buf, size_t n, double r, double g, double b) {
+    int R = (int)floor(r * 255.0 + 0.5);
+    int G = (int)floor(g * 255.0 + 0.5);
+    int B = (int)floor(b * 255.0 + 0.5);
+    if (R < 0) R = 0; if (R > 255) R = 255;
+    if (G < 0) G = 0; if (G > 255) G = 255;
+    if (B < 0) B = 0; if (B > 255) B = 255;
+    snprintf(buf, n, "rgb(%d,%d,%d)", R, G, B);
+}
+
+static void svg_circle(double cx, double cy, double radius, double linewidth,
+                       double cr, double cg, double cb, double ca) {
+    char col[32];
+    double x, y, r, lw;
+    if (!svg_shapes)
+        return;
+    x = cx * svg_scale;
+    y = cy * svg_scale;
+    r = radius * svg_scale;
+    lw = linewidth * svg_scale;
+    svg_color(col, sizeof(col), cr, cg, cb);
+    sl_appendf(svg_shapes,
+               "<circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" fill=\"none\" stroke=\"#000000\" stroke-opacity=\"0.75\" stroke-width=\"%.2f\"/>\n",
+               x, y, r, lw + 2.0);
+    sl_appendf(svg_shapes,
+               "<circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" fill=\"none\" stroke=\"%s\" stroke-opacity=\"%.2f\" stroke-width=\"%.2f\"/>\n",
+               x, y, r, col, ca, lw);
+}
+
+static void svg_line_ex(double x1, double y1, double x2, double y2, double linewidth,
+                        double cr, double cg, double cb, double ca, anbool outline) {
+    char col[32];
+    double X1, Y1, X2, Y2, lw;
+    if (!svg_shapes)
+        return;
+    X1 = x1 * svg_scale; Y1 = y1 * svg_scale;
+    X2 = x2 * svg_scale; Y2 = y2 * svg_scale;
+    lw = linewidth * svg_scale;
+    svg_color(col, sizeof(col), cr, cg, cb);
+    if (outline)
+        sl_appendf(svg_shapes,
+                   "<line x1=\"%.2f\" y1=\"%.2f\" x2=\"%.2f\" y2=\"%.2f\" stroke=\"#000000\" stroke-opacity=\"0.75\" stroke-width=\"%.2f\" stroke-linecap=\"round\"/>\n",
+                   X1, Y1, X2, Y2, lw + 2.0);
+    sl_appendf(svg_shapes,
+               "<line x1=\"%.2f\" y1=\"%.2f\" x2=\"%.2f\" y2=\"%.2f\" stroke=\"%s\" stroke-opacity=\"%.2f\" stroke-width=\"%.2f\" stroke-linecap=\"round\"/>\n",
+               X1, Y1, X2, Y2, col, ca, lw);
+}
+
+static void svg_text(double px, double py, const char* txt,
+                     double cr, double cg, double cb, double ca) {
+    char col[32];
+    double x, y, fs;
+    if (!svg_labels)
+        return;
+    x = px * svg_scale;
+    y = py * svg_scale;
+    fs = svg_fontsize * svg_scale;
+    svg_color(col, sizeof(col), cr, cg, cb);
+    sl_appendf(svg_labels,
+               "<text x=\"%.2f\" y=\"%.2f\" font-family=\"DejaVu Sans Mono, monospace\" font-weight=\"bold\" font-size=\"%.2f\" fill=\"none\" stroke=\"#000000\" stroke-width=\"3\" stroke-opacity=\"0.85\" stroke-linejoin=\"round\">",
+               x, y, fs);
+    svg_escape_append(svg_labels, txt);
+    sl_append(svg_labels, "</text>\n");
+    sl_appendf(svg_labels,
+               "<text x=\"%.2f\" y=\"%.2f\" font-family=\"DejaVu Sans Mono, monospace\" font-weight=\"bold\" font-size=\"%.2f\" fill=\"%s\" fill-opacity=\"%.2f\">",
+               x, y, fs, col, ca);
+    svg_escape_append(svg_labels, txt);
+    sl_append(svg_labels, "</text>\n");
+}
+
+static void write_svg(const char* outfn, int W, int H) {
+    FILE* f = stdout;
+    char* s;
+    if (strcmp(outfn, "-") != 0) {
+        f = fopen(outfn, "w");
+        if (!f) {
+            ERROR("Failed to open SVG output %s", outfn);
+            exit(-1);
+        }
+    }
+    fprintf(f, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    fprintf(f, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">\n", W, H, W, H);
+    fprintf(f, "<g class=\"annotations\">\n");
+    if (svg_shapes) {
+        s = sl_implode(svg_shapes, "");
+        fputs(s, f);
+        free(s);
+    }
+    if (svg_labels) {
+        s = sl_implode(svg_labels, "");
+        fputs(s, f);
+        free(s);
+    }
+    fprintf(f, "</g>\n</svg>\n");
+    if (f != stdout)
+        fclose(f);
+}
+
 static void add_text(cairos_t* cairos,
                      const char* txt, double px, double py,
-                     char halign, char valign) {
+                     char halign, char valign,
+                     double cr, double cg, double cb, double ca) {
     cairo_text_extents_t textents;
     double l,r,t,b;
     double margin = 2.0;
@@ -181,6 +301,8 @@ static void add_text(cairos_t* cairos,
     cairo_stroke(cairos->shapesmask);
     cairo_restore(cairos->shapesmask);
 
+    if (svg_labels)
+        svg_text(px, py, txt, cr, cg, cb, ca);
 }
 
 static void color_for_radec(double ra, double dec, float* r, float* g, float* b) {
@@ -201,6 +323,7 @@ int main(int argc, char** args) {
     sip_t sip;
     double scale = 1.0;
     anbool pngformat = TRUE;
+    anbool svg_format = FALSE;
 
     char* hdpath = NULL;
     anbool HD = FALSE;
@@ -340,6 +463,11 @@ int main(int argc, char** args) {
             break;
         case 'p':
             pngformat = FALSE;
+            svg_format = FALSE;
+            break;
+        case 'S':
+            svg_format = TRUE;
+            pngformat = FALSE;
             break;
         case 's':
             scale = atof(optarg);
@@ -440,6 +568,13 @@ int main(int argc, char** args) {
         exit(-1);
     }
 
+    if (svg_format && !justlist) {
+        svg_shapes = sl_new(1024);
+        svg_labels = sl_new(1024);
+        svg_scale = scale;
+        svg_fontsize = fontsize;
+    }
+
     if (!justlist) {
         /*
          Cairo layers:
@@ -516,23 +651,39 @@ int main(int argc, char** args) {
             logverb("Plotting grid lines from RA=%g to %g in steps of %g; Dec=%g to %g in steps of %g\n",
                     ramin, ramax, rastep, decmin, decmax, decstep);
             for (dec = decstep * floor(decmin / decstep); dec<=decmax; dec+=decstep) {
+                double prevx = 0, prevy = 0;
+                anbool have_prev = FALSE;
                 logverb("  dec=%g\n", dec);
                 for (i=0; i<=N; i++) {
                     ra = ramin + ((double)i / (double)N) * (ramax - ramin);
                     if (!sip_radec2pixelxy(&sip, ra, dec, &px, &py))
                         continue;
+                    if (svg_shapes) {
+                        if (have_prev)
+                            svg_line_ex(prevx, prevy, px, py, lw,
+                                        gridcolor[0], gridcolor[1], gridcolor[2], 1.0, FALSE);
+                        prevx = px; prevy = py; have_prev = TRUE;
+                    }
                     // first time, move_to; else line_to
                     ((ra == ramin) ? cairo_move_to : cairo_line_to)(cairo, px, py);
                 }
                 cairo_stroke(cairo);
             }
             for (ra = rastep * floor(ramin / rastep); ra <= ramax; ra += rastep) {
+                double prevx = 0, prevy = 0;
+                anbool have_prev = FALSE;
                 //for (dec=decmin; dec<=decmax; dec += (decmax - decmin)/(double)N) {
                 logverb("  ra=%g\n", ra);
                 for (i=0; i<=N; i++) {
                     dec = decmin + ((double)i / (double)N) * (decmax - decmin);
                     if (!sip_radec2pixelxy(&sip, ra, dec, &px, &py))
                         continue;
+                    if (svg_shapes) {
+                        if (have_prev)
+                            svg_line_ex(prevx, prevy, px, py, lw,
+                                        gridcolor[0], gridcolor[1], gridcolor[2], 1.0, FALSE);
+                        prevx = px; prevy = py; have_prev = TRUE;
+                    }
                     // first time, move_to; else line_to
                     ((dec == decmin) ? cairo_move_to : cairo_line_to)(cairo, px, py);
                 }
@@ -627,6 +778,8 @@ int main(int argc, char** args) {
                     cairo_stroke(cairobg);
                     cairo_arc(cairoshapes, px, py, crad, 0.0, 2.0*M_PI);
                     cairo_stroke(cairoshapes);
+                    if (svg_shapes)
+                        svg_circle(px, py, crad, cw, r, g, b, 0.8);
                 }
                 radecdeg2xyzarr(ra, dec, xyz);
                 cmass[0] += xyz[0];
@@ -667,7 +820,7 @@ int main(int argc, char** args) {
                 py = H/scale - textents.height;
             logverb("%s at (%g, %g)\n", shortname, px, py);
 
-            add_text(cairos, longname, px, py, halign, valign);
+            add_text(cairos, longname, px, py, halign, valign, r, g, b, 0.8);
 
             // Draw the lines.
             cairo_set_line_width(cairo, lw);
@@ -693,6 +846,10 @@ int main(int argc, char** args) {
                 cairo_move_to(cairoshapes, px1 + dx*gapfrac, py1 + dy*gapfrac);
                 cairo_line_to(cairoshapes, px1 + dx*(1.0-gapfrac), py1 + dy*(1.0-gapfrac));
                 cairo_stroke(cairoshapes);
+                if (svg_shapes)
+                    svg_line_ex(px1 + dx*gapfrac, py1 + dy*gapfrac,
+                                px1 + dx*(1.0-gapfrac), py1 + dy*(1.0-gapfrac),
+                                lw, r, g, b, 0.8, TRUE);
             }
             il_free(lines);
         }
@@ -782,8 +939,8 @@ int main(int argc, char** args) {
             else
                 printf("The star %s\n", bs->name);
 
+            float r = 1, g = 1, b = 1;
             if (!justlist) {
-                float r,g,b;
                 // set color based on RA,Dec to match constellations above.
                 if (whitetext) {
                     r = g = b = 1;
@@ -792,11 +949,13 @@ int main(int argc, char** args) {
                 }
                 cairo_set_source_rgba(cairoshapes, r,g,b,0.8);
                 cairo_set_source_rgba(cairo, r,g,b, 0.8);
+                if (svg_shapes)
+                    svg_circle(px, py, crad, cw, r, g, b, 0.8);
             }
 
             if (!justlist)
                 add_text(cairos, text, px + label_offset, py + dy,
-                         halign, valign);
+                         halign, valign, r, g, b, 0.8);
 
             free(text);
 
@@ -893,8 +1052,11 @@ int main(int argc, char** args) {
                 debug("size: %f arcsec, pixsize: %f pixels\n", ngc->size, pixsize);
                 cairo_stroke(cairoshapes);
 
+                if (svg_shapes)
+                    svg_circle(px, py, pixsize/2.0, nw, 1.0, 1.0, 1.0, 1.0);
+
                 add_text(cairos, text, px + label_offset, py + dy,
-                         halign, valign);
+                         halign, valign, 1.0, 1.0, 1.0, 1.0);
             }
 
             if (json) {
@@ -961,10 +1123,13 @@ int main(int argc, char** args) {
                 cairo_arc(cairoshapes, px, py, crad, 0.0, 2.0*M_PI);
                 cairo_stroke(cairoshapes);
 
+                if (svg_shapes)
+                    svg_circle(px, py, crad, cw, 1.0, 1.0, 1.0, 1.0);
+
                 px -= (textents.width * 0.5);
                 py -= (crad + 4.0);
 
-                add_text(cairos, txt, px, py, halign, valign);
+                add_text(cairos, txt, px, py, halign, valign, 1.0, 1.0, 1.0, 1.0);
             }
 
             if (json)
@@ -999,48 +1164,57 @@ int main(int argc, char** args) {
     if (justlist)
         return 0;
 
-    target = cairo_image_surface_create_for_data(img, CAIRO_FORMAT_ARGB32, W, H, W*4);
-    cairot = cairo_create(target);
-    cairo_set_source_rgba(cairot, 0, 0, 0, 1);
-
-    // Here's where you set the background surface's properties...
-    cairo_set_source_surface(cairot, surfbg, 0, 0);
-    cairo_mask_surface(cairot, surfshapesmask, 0, 0);
-    cairo_stroke(cairot);
-
-    // Add on the shapes.
-    cairo_set_source_surface(cairot, surfshapes, 0, 0);
-    //cairo_mask_surface(cairot, surfshapes, 0, 0);
-    cairo_mask_surface(cairot, surfshapesmask, 0, 0);
-    cairo_stroke(cairot);
-
-    // Add on the foreground.
-    cairo_set_source_surface(cairot, surffg, 0, 0);
-    cairo_mask_surface(cairot, surffg, 0, 0);
-    cairo_stroke(cairot);
-
-    // Convert image for output...
-    cairoutils_argb32_to_rgba(img, W, H);
-
-    if (pngformat) {
-        if (cairoutils_write_png(outfn, img, W, H)) {
-            ERROR("Failed to write PNG");
-            exit(-1);
-        }
+    if (svg_format) {
+        write_svg(outfn, W, H);
+        sl_free2(svg_shapes);
+        svg_shapes = NULL;
+        sl_free2(svg_labels);
+        svg_labels = NULL;
     } else {
-        if (cairoutils_write_ppm(outfn, img, W, H)) {
-            ERROR("Failed to write PPM");
-            exit(-1);
+        target = cairo_image_surface_create_for_data(img, CAIRO_FORMAT_ARGB32, W, H, W*4);
+        cairot = cairo_create(target);
+        cairo_set_source_rgba(cairot, 0, 0, 0, 1);
+
+        // Here's where you set the background surface's properties...
+        cairo_set_source_surface(cairot, surfbg, 0, 0);
+        cairo_mask_surface(cairot, surfshapesmask, 0, 0);
+        cairo_stroke(cairot);
+
+        // Add on the shapes.
+        cairo_set_source_surface(cairot, surfshapes, 0, 0);
+        //cairo_mask_surface(cairot, surfshapes, 0, 0);
+        cairo_mask_surface(cairot, surfshapesmask, 0, 0);
+        cairo_stroke(cairot);
+
+        // Add on the foreground.
+        cairo_set_source_surface(cairot, surffg, 0, 0);
+        cairo_mask_surface(cairot, surffg, 0, 0);
+        cairo_stroke(cairot);
+
+        // Convert image for output...
+        cairoutils_argb32_to_rgba(img, W, H);
+
+        if (pngformat) {
+            if (cairoutils_write_png(outfn, img, W, H)) {
+                ERROR("Failed to write PNG");
+                exit(-1);
+            }
+        } else {
+            if (cairoutils_write_ppm(outfn, img, W, H)) {
+                ERROR("Failed to write PPM");
+                exit(-1);
+            }
         }
+
+        cairo_surface_destroy(target);
+        cairo_destroy(cairot);
     }
 
-    cairo_surface_destroy(target);
     cairo_surface_destroy(surfshapesmask);
     cairo_surface_destroy(surffg);
     cairo_surface_destroy(surfbg);
     cairo_surface_destroy(surfshapes);
     cairo_destroy(cairo);
-    cairo_destroy(cairot);
     cairo_destroy(cairobg);
     cairo_destroy(cairoshapes);
     cairo_destroy(cairoshapesmask);
